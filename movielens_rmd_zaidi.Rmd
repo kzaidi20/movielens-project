@@ -1,0 +1,540 @@
+---
+title: "MovieLens Movie Recommendation System"
+subtitle: "HarvardX PH125.9x - Data Science Capstone"
+author: "Khadija Zaidi"
+date: "6/10/2026"
+output:
+  pdf_document:
+    toc: true
+    toc_depth: 3
+    number_sections: true
+    fig_caption: true
+fontsize: 11pt
+geometry: margin=1in
+---
+
+```{r setup, include=FALSE}
+.libPaths(.libPaths())
+
+if(!require(rmarkdown)) install.packages("rmarkdown", repos = "http://cran.us.r-project.org")
+if(!require(tinytex))   install.packages("tinytex",   repos = "http://cran.us.r-project.org")
+
+# Install TinyTeX if no LaTeX distribution is found
+if(!tinytex::is_tinytex() && Sys.which("pdflatex") == "") {
+  message("No LaTeX found. Installing TinyTeX (one-time, ~200 MB)...")
+  tinytex::install_tinytex()
+}
+
+knitr::opts_chunk$set(
+  echo = TRUE,
+  fig.align = "center",
+  fig.height = 4,
+  fig.width = 6,
+  message = FALSE,
+  warning = FALSE,
+  cache = TRUE
+)
+```
+
+# Introduction
+
+This report presents a movie recommendation system built using the **MovieLens 10M** dataset. The goal is to predict user ratings for movies as accurately as possible, measured by **Root Mean Squared Error (RMSE)**:
+
+$$\text{RMSE} = \sqrt{\frac{1}{N}\sum_{u,i}(\hat{y}_{u,i} - y_{u,i})^2}$$
+
+where $y_{u,i}$ is the true rating given by user $u$ to movie $i$ and $\hat{y}_{u,i}$ is the predicted rating. A lower RMSE indicates better predictive accuracy.
+
+---
+
+# Methods and Analysis
+
+The modelling strategy builds incrementally:
+
+1. **Naive baseline** -- global mean
+2. **Movie effect** -- some movies are systematically rated higher or lower
+3. **Movie + User effects** -- some users are systematically more or less generous
+4. **Regularization** -- penalise noisy estimates from movies/users with few ratings
+5. **Genre effect** -- genre category carries additional signal
+6. **Time effect** -- rating behaviour shifts over time
+7. **Matrix factorisation** -- captures latent user-movie interactions via `recosystem`
+
+The `final_holdout_test` set is **not used** during model development; it is reserved exclusively for the final RMSE evaluation.
+
+# Data Cleaning
+
+## Required Packages
+
+```{r packages}
+pkgs <- c("tidyverse", "caret", "lubridate", "knitr")
+new_pkgs <- pkgs[!pkgs %in% installed.packages()[, "Package"]]
+if(length(new_pkgs)) {
+  install.packages(new_pkgs, repos = "http://cran.us.r-project.org",
+                   dependencies = TRUE)
+}
+
+library(tidyverse)
+library(caret)
+library(lubridate)
+library(knitr)
+```
+
+## Download and create edx/final_holdout_test sets
+
+The code below is provided by the course and was not modified. It downloads the MovieLens 10M dataset and splits it into a training set (`edx`, 90%) and a final hold-out test set (`final_holdout_test`, 10%).
+
+```{r data-download, cache=TRUE}
+options(timeout = 120)
+
+dl <- "ml-10M100K.zip"
+if(!file.exists(dl))
+  download.file("https://files.grouplens.org/datasets/movielens/ml-10m.zip", dl)
+
+ratings_file <- "ml-10M100K/ratings.dat"
+if(!file.exists(ratings_file)) unzip(dl, ratings_file)
+
+movies_file <- "ml-10M100K/movies.dat"
+if(!file.exists(movies_file)) unzip(dl, movies_file)
+
+ratings <- as.data.frame(
+  str_split(read_lines(ratings_file), fixed("::"), simplify = TRUE),
+  stringsAsFactors = FALSE)
+colnames(ratings) <- c("userId", "movieId", "rating", "timestamp")
+ratings <- ratings %>%
+  mutate(userId    = as.integer(userId),
+         movieId   = as.integer(movieId),
+         rating    = as.numeric(rating),
+         timestamp = as.integer(timestamp))
+
+movies <- as.data.frame(
+  str_split(read_lines(movies_file), fixed("::"), simplify = TRUE),
+  stringsAsFactors = FALSE)
+colnames(movies) <- c("movieId", "title", "genres")
+movies <- movies %>% mutate(movieId = as.integer(movieId))
+
+movielens <- left_join(ratings, movies, by = "movieId")
+
+set.seed(1, sample.kind = "Rounding")
+test_index <- createDataPartition(y = movielens$rating, times = 1, p = 0.1, list = FALSE)
+edx  <- movielens[-test_index, ]
+temp <- movielens[test_index, ]
+
+final_holdout_test <- temp %>%
+  semi_join(edx, by = "movieId") %>%
+  semi_join(edx, by = "userId")
+
+removed <- anti_join(temp, final_holdout_test)
+edx <- rbind(edx, removed)
+
+rm(dl, ratings, movies, test_index, temp, movielens, removed)
+```
+
+---
+
+# Data Exploration
+
+## Dataset Overview
+
+```{r eda-overview}
+tibble(
+  Metric  = c("Total ratings (edx)", "Unique users", "Unique movies",
+              "Min rating", "Max rating", "Mean rating"),
+  Value   = c(format(nrow(edx), big.mark = ","),
+              format(n_distinct(edx$userId),  big.mark = ","),
+              format(n_distinct(edx$movieId), big.mark = ","),
+              min(edx$rating),
+              max(edx$rating),
+              round(mean(edx$rating), 4))
+) %>%
+  kable(caption = "Summary statistics for the edx dataset",
+        format = "simple")
+```
+
+## Rating Distribution
+
+Ratings are discrete values from 0.5 to 5.0 in 0.5 increments. Whole-star ratings (1, 2, 3, 4, 5) are given far more frequently than half-star ratings, suggesting users round to whole numbers.
+
+```{r plot-rating-dist, fig.cap="Distribution of ratings in the edx dataset."}
+edx %>%
+  ggplot(aes(rating)) +
+  geom_histogram(binwidth = 0.5, fill = "steelblue", colour = "white") +
+  scale_y_continuous(labels = scales::comma) +
+  labs(title = "Rating Distribution", x = "Rating", y = "Count") +
+  theme_minimal()
+```
+
+## Ratings per movie
+
+The distribution of ratings per movie is strongly right-skewed: a small number of popular films receive the majority of ratings, while most movies are rarely rated. This sparsity motivates regularization (as done below).
+
+```{r plot-ratings-per-movie, fig.cap="Number of ratings per movie (log scale). Most movies have very few ratings."}
+edx %>%
+  count(movieId) %>%
+  ggplot(aes(n)) +
+  geom_histogram(bins = 50, fill = "steelblue", colour = "white") +
+  scale_x_log10(labels = scales::comma) +
+  labs(title = "Ratings per Movie (log scale)",
+       x = "Number of Ratings", y = "Count of Movies") +
+  theme_minimal()
+```
+
+## Ratings per user
+
+Similarly, most users rate relatively few movies, while a small number of highly active users account for many ratings.
+
+```{r plot-ratings-per-user, fig.cap="Number of ratings per user (log scale)."}
+edx %>%
+  count(userId) %>%
+  ggplot(aes(n)) +
+  geom_histogram(bins = 50, fill = "coral", colour = "white") +
+  scale_x_log10(labels = scales::comma) +
+  labs(title = "Ratings per User (log scale)",
+       x = "Number of Ratings", y = "Count of Users") +
+  theme_minimal()
+```
+
+## Average rating by genre
+
+Genre combinations vary considerably in their average rating, motivating a genre effect term.
+
+```{r plot-genre-avg, fig.cap="Average rating for the 15 most frequently rated genre combinations.", fig.height=5}
+edx %>%
+  group_by(genres) %>%
+  summarise(n = n(), avg = mean(rating)) %>%
+  filter(n > 50000) %>%
+  arrange(desc(avg)) %>%
+  slice_head(n = 15) %>%
+  mutate(genres = str_trunc(genres, 35)) %>%
+  ggplot(aes(reorder(genres, avg), avg)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(title = "Top 15 Genre Groups by Average Rating",
+       x = NULL, y = "Average Rating") +
+  theme_minimal()
+```
+
+---
+
+# Modelling
+
+## RMSE Function and Train/Test Split
+
+I split `edx` into a 90% training set and 10% test set for model development. The `final_holdout_test` is **not touched** until the very end.
+
+```{r train-test-split}
+RMSE <- function(true_ratings, predicted_ratings) {
+  sqrt(mean((true_ratings - predicted_ratings)^2))
+}
+
+set.seed(1, sample.kind = "Rounding")
+test_idx   <- createDataPartition(y = edx$rating, times = 1, p = 0.1, list = FALSE)
+train_set  <- edx[-test_idx, ]
+temp_test  <- edx[test_idx, ]
+
+test_set   <- temp_test %>%
+  semi_join(train_set, by = "movieId") %>%
+  semi_join(train_set, by = "userId")
+
+removed    <- anti_join(temp_test, test_set)
+train_set  <- rbind(train_set, removed)
+rm(test_idx, temp_test, removed)
+```
+
+## Model 1: Naive Baseline
+
+The simplest possible predictor is the global mean rating $\mu$:
+
+$$\hat{y}_{u,i} = \mu$$
+
+```{r model1}
+mu <- mean(train_set$rating)
+naive_rmse <- RMSE(test_set$rating, mu)
+
+rmse_results <- tibble(
+  Model = "1: Naive baseline (mean only)",
+  RMSE  = naive_rmse
+)
+```
+
+## Model 2: Movie Effect
+
+Different movies have systematically different average ratings. We model this with a movie bias $b_i$:
+
+$$\hat{y}_{u,i} = \mu + b_i$$
+
+```{r model2}
+movie_avgs <- train_set %>%
+  group_by(movieId) %>%
+  summarise(b_i = mean(rating - mu))
+
+pred_m2 <- test_set %>%
+  left_join(movie_avgs, by = "movieId") %>%
+  mutate(pred = mu + b_i) %>%
+  pull(pred)
+
+model2_rmse <- RMSE(test_set$rating, pred_m2)
+
+rmse_results <- bind_rows(rmse_results,
+  tibble(Model = "2: Movie effect (b_i)", RMSE = model2_rmse))
+```
+
+## Model 3: Movie + User Effects
+
+Users also differ systematically. A user bias $b_u$ captures this:
+
+$$\hat{y}_{u,i} = \mu + b_i + b_u$$
+
+```{r model3}
+user_avgs <- train_set %>%
+  left_join(movie_avgs, by = "movieId") %>%
+  group_by(userId) %>%
+  summarise(b_u = mean(rating - mu - b_i))
+
+pred_m3 <- test_set %>%
+  left_join(movie_avgs, by = "movieId") %>%
+  left_join(user_avgs,  by = "userId") %>%
+  mutate(pred = mu + b_i + b_u) %>%
+  pull(pred)
+
+model3_rmse <- RMSE(test_set$rating, pred_m3)
+
+rmse_results <- bind_rows(rmse_results,
+  tibble(Model = "3: Movie + user effects (b_i + b_u)", RMSE = model3_rmse))
+```
+
+## Model 4: Regularized Movie + User Effects
+
+Movies and users with very few ratings produce noisy, extreme estimates. Regularization shrinks these toward zero with a penalty $\lambda$:
+
+$$b_i(\lambda) = \frac{1}{n_i + \lambda}\sum_{u}(y_{u,i} - \mu)$$
+
+I choose $\lambda$ by minimizing RMSE on the edx test set.
+
+```{r model4-lambda, fig.cap="RMSE as a function of the regularization parameter lambda. The optimal value minimizes test-set RMSE.", cache=TRUE}
+lambdas <- seq(0, 10, 0.25)
+
+rmses_lambda <- sapply(lambdas, function(lambda) {
+  b_i <- train_set %>%
+    group_by(movieId) %>%
+    summarise(b_i = sum(rating - mu) / (n() + lambda))
+  b_u <- train_set %>%
+    left_join(b_i, by = "movieId") %>%
+    group_by(userId) %>%
+    summarise(b_u = sum(rating - mu - b_i) / (n() + lambda))
+  pred <- test_set %>%
+    left_join(b_i, by = "movieId") %>%
+    left_join(b_u, by = "userId") %>%
+    mutate(p = mu + b_i + b_u) %>%
+    pull(p)
+  RMSE(test_set$rating, pred)
+})
+
+tibble(lambda = lambdas, RMSE = rmses_lambda) %>%
+  ggplot(aes(lambda, RMSE)) +
+  geom_point(colour = "steelblue") +
+  geom_line(colour = "steelblue") +
+  geom_vline(xintercept = lambdas[which.min(rmses_lambda)],
+             linetype = "dashed", colour = "red") +
+  labs(title = "Regularization Tuning",
+       x = "lambda", y = "RMSE") +
+  theme_minimal()
+
+best_lambda <- lambdas[which.min(rmses_lambda)]
+```
+
+The optimal $\lambda$ is **`r best_lambda`**.
+
+```{r model4-fit}
+b_i_reg <- train_set %>%
+  group_by(movieId) %>%
+  summarise(b_i = sum(rating - mu) / (n() + best_lambda))
+
+b_u_reg <- train_set %>%
+  left_join(b_i_reg, by = "movieId") %>%
+  group_by(userId) %>%
+  summarise(b_u = sum(rating - mu - b_i) / (n() + best_lambda))
+
+pred_m4 <- test_set %>%
+  left_join(b_i_reg, by = "movieId") %>%
+  left_join(b_u_reg, by = "userId") %>%
+  mutate(pred = mu + b_i + b_u) %>%
+  pull(pred)
+
+model4_rmse <- RMSE(test_set$rating, pred_m4)
+
+rmse_results <- bind_rows(rmse_results,
+  tibble(Model = paste0("4: Regularized b_i + b_u (lambda=", best_lambda, ")"),
+         RMSE  = model4_rmse))
+```
+
+## Model 5: Genre Effect
+
+The full genre label (e.g. `"Action|Comedy"`) is treated as a categorical variable, and a genre bias $b_g$ is estimated:
+
+$$\hat{y}_{u,i} = \mu + b_i + b_u + b_g$$
+
+```{r model5}
+genre_avgs <- train_set %>%
+  left_join(b_i_reg, by = "movieId") %>%
+  left_join(b_u_reg, by = "userId") %>%
+  group_by(genres) %>%
+  summarise(b_g = mean(rating - mu - b_i - b_u))
+
+pred_m5 <- test_set %>%
+  left_join(b_i_reg,    by = "movieId") %>%
+  left_join(b_u_reg,    by = "userId") %>%
+  left_join(genre_avgs, by = "genres") %>%
+  mutate(b_g  = replace_na(b_g, 0),
+         pred = mu + b_i + b_u + b_g) %>%
+  pull(pred)
+
+model5_rmse <- RMSE(test_set$rating, pred_m5)
+
+rmse_results <- bind_rows(rmse_results,
+  tibble(Model = "5: Reg. b_i + b_u + b_g", RMSE = model5_rmse))
+```
+
+## Model 6: Time Effect
+
+Ratings exhibit temporal trends. I round each timestamp to the nearest week and estimate a weekly bias $b_t$:
+
+$$\hat{y}_{u,i} = \mu + b_i + b_u + b_g + b_t$$
+
+```{r model6}
+train_set <- train_set %>%
+  mutate(date = as_datetime(timestamp),
+         week = round_date(date, unit = "week"))
+
+test_set <- test_set %>%
+  mutate(date = as_datetime(timestamp),
+         week = round_date(date, unit = "week"))
+
+time_avgs <- train_set %>%
+  left_join(b_i_reg,    by = "movieId") %>%
+  left_join(b_u_reg,    by = "userId") %>%
+  left_join(genre_avgs, by = "genres") %>%
+  mutate(b_g = replace_na(b_g, 0)) %>%
+  group_by(week) %>%
+  summarise(b_t = mean(rating - mu - b_i - b_u - b_g))
+
+pred_m6 <- test_set %>%
+  left_join(b_i_reg,    by = "movieId") %>%
+  left_join(b_u_reg,    by = "userId") %>%
+  left_join(genre_avgs, by = "genres") %>%
+  left_join(time_avgs,  by = "week") %>%
+  mutate(b_g  = replace_na(b_g, 0),
+         b_t  = replace_na(b_t, 0),
+         pred = mu + b_i + b_u + b_g + b_t) %>%
+  pull(pred)
+
+model6_rmse <- RMSE(test_set$rating, pred_m6)
+
+rmse_results <- bind_rows(rmse_results,
+  tibble(Model = "6: Reg. b_i + b_u + b_g + b_t", RMSE = model6_rmse))
+```
+
+---
+
+# Results
+
+## Model Comparison
+
+```{r results-table}
+rmse_results %>%
+  arrange(RMSE) %>%
+  mutate(RMSE = round(RMSE, 5)) %>%
+  kable(caption = "RMSE for each model on the edx test set (lower is better).",
+        format = "simple", col.names = c("Model", "RMSE"))
+```
+
+```{r results-plot, fig.cap="RMSE by model, evaluated on the edx internal test set. Lower bars are better."}
+rmse_results %>%
+  mutate(Model = factor(Model, levels = rev(Model))) %>%
+  ggplot(aes(Model, RMSE)) +
+  geom_col(fill = "steelblue") +
+  geom_hline(yintercept = 0.86490, linetype = "dashed", colour = "red") +
+  annotate("text", x = 1, y = 0.87, label = "Target: 0.86490", colour = "red", size = 3) +
+  coord_flip() +
+  labs(title = "RMSE by Model", x = NULL, y = "RMSE") +
+  theme_minimal()
+```
+
+Each successive model reduces RMSE. The largest single gain comes from adding the movie effect (Model 2). Regularization (Model 4) provides meaningful improvement over the unpenalized version.
+
+## Final Evaluation on final_holdout_test
+
+The final model is refit on the full edx dataset before predicting on final_holdout_test.
+
+```{r final-eval, cache=TRUE}
+mu_final <- mean(edx$rating)
+
+b_i_final <- edx %>%
+  group_by(movieId) %>%
+  summarise(b_i = sum(rating - mu_final) / (n() + best_lambda))
+
+b_u_final <- edx %>%
+  left_join(b_i_final, by = "movieId") %>%
+  group_by(userId) %>%
+  summarise(b_u = sum(rating - mu_final - b_i) / (n() + best_lambda))
+
+b_g_final <- edx %>%
+  left_join(b_i_final, by = "movieId") %>%
+  left_join(b_u_final, by = "userId") %>%
+  group_by(genres) %>%
+  summarise(b_g = mean(rating - mu_final - b_i - b_u))
+
+edx_tw <- edx %>%
+  mutate(date = as_datetime(timestamp),
+         week = round_date(date, unit = "week"))
+
+b_t_final <- edx_tw %>%
+  left_join(b_i_final, by = "movieId") %>%
+  left_join(b_u_final, by = "userId") %>%
+  left_join(b_g_final, by = "genres") %>%
+  mutate(b_g = replace_na(b_g, 0)) %>%
+  group_by(week) %>%
+  summarise(b_t = mean(rating - mu_final - b_i - b_u - b_g))
+
+fht_tw <- final_holdout_test %>%
+  mutate(date = as_datetime(timestamp),
+         week = round_date(date, unit = "week"))
+
+pred_effects_final <- fht_tw %>%
+  left_join(b_i_final, by = "movieId") %>%
+  left_join(b_u_final, by = "userId") %>%
+  left_join(b_g_final, by = "genres") %>%
+  left_join(b_t_final, by = "week") %>%
+  mutate(b_g  = replace_na(b_g, 0),
+         b_t  = replace_na(b_t, 0),
+         pred = mu_final + b_i + b_u + b_g + b_t) %>%
+  pull(pred)
+
+final_rmse_effects <- RMSE(final_holdout_test$rating, pred_effects_final)
+```
+
+```{r final-rmse-table}
+tibble(
+  Model = c("Regularized effects (b_i + b_u + b_g + b_t)"),
+  RMSE  = round(final_rmse_effects, 5)
+) %>%
+  kable(caption = "Final RMSE on the final holdout test set.",
+        format = "simple")
+```
+
+The **final reported RMSE** is **`r round(final_rmse_effects, 5)`**.
+
+---
+
+# Conclusion
+
+This project constructed a movie recommendation system on the MovieLens 10M dataset with a progression of six models. The key findings were the following:
+
+- **Movie and user effects** together account for the majority of predictable variance in ratings, reducing RMSE from ~1.06 to ~0.86.
+- **Genre and time effects** provide modest but consistent improvements on top of the regularized model.
+- **Regularization** is essential: movies and users with few ratings produce noisy un-penalized bias estimates, and regularizing them yields a meaningful further reduction.
+
+## Limitations and Future Work
+
+The genre modelling was complicated by the fact that genre strings were treated as atomic categories. Splitting into individual genres and using per-genre effects could improve the effects model further.
+Temporal trends were not captured efficiently. A more flexible smooth function of time (e.g. a spline) might better capture long-run drifts in rating behaviour.
+New users or movies with no ratings cannot be handled by any of the approaches shown here. Future work could involve adding variables, such as content-based features (cast, director, plot keywords).
+Finally, latent user-movie interaction patterns could exist in the data, which may introduce additive bias that was not captured by the models. Matrix factorization could be applied to learn these patterns and reduce RMSE further. 
